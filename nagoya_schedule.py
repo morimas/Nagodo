@@ -2,9 +2,18 @@ import sys
 import re
 import ssl
 import html
-from datetime import datetime, timedelta
+import time
+import http.client
+from datetime import datetime, timedelta, timezone
 import urllib.request
+import urllib.error
 import os
+
+# GitHub Actions上ではUTCで動くため、日付・時刻は日本時間で扱う
+JST = timezone(timedelta(hours=9))
+
+def now_jst():
+    return datetime.now(JST)
 
 # ==============================================================================
 # 設定項目
@@ -88,6 +97,43 @@ def get_target_date_range(base_date):
     return target_dates
 
 # ==============================================================================
+# ページ取得（タイムアウト・途中切断に備えてリトライする）
+# ==============================================================================
+def fetch_month_html(target_url, headers, ssl_context, attempts=4):
+    """取得できたらHTML文字列、404ならNoneを返す。失敗し続けたら例外を送出する。"""
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            req = urllib.request.Request(target_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30, context=ssl_context) as resp:
+                raw_bytes = resp.read()
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            last_error = e
+        except http.client.IncompleteRead as e:
+            # 本文が最後まで届いていれば、終端だけ欠けていても使える
+            if e.partial and b'</html>' in e.partial.lower():
+                raw_bytes = e.partial
+                break
+            last_error = e
+        except Exception as e:
+            last_error = e
+        if attempt < attempts:
+            wait = 3 * (2 ** (attempt - 1))  # 3秒、6秒、12秒
+            print(f"[通信注意] 取得失敗 ({last_error})。{wait}秒後に再試行します ({attempt}/{attempts})", file=sys.stderr)
+            time.sleep(wait)
+    else:
+        raise RuntimeError(f"データ取得に{attempts}回失敗しました: {last_error}")
+
+    try:
+        html_text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError:
+        html_text = raw_bytes.decode('shift_jis', errors='ignore')
+    return html.unescape(html_text)
+
+# ==============================================================================
 # メイン処理
 # ==============================================================================
 def fetch_schedule(base_date):
@@ -122,88 +168,84 @@ def fetch_schedule(base_date):
         'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
     }
 
-    for y, m in years_months:
+    fetched_months = 0
+    for y, m in sorted(years_months):
         target_url = f"{BASE_URL}?year={y}&month={m:02d}"
-        
+
+        # 取得に失敗したら例外で止める。空の結果でindex.htmlを上書きしないため。
         try:
-            req = urllib.request.Request(target_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=15, context=ssl_context) as resp:
-                raw_bytes = resp.read()
+            html_text = fetch_month_html(target_url, headers, ssl_context)
+        except Exception as e:
+            raise RuntimeError(f"{y}年{m}月の{e}") from e
+        if html_text is None:  # 404の月は従来どおり飛ばす
+            continue
+        fetched_months += 1
+
+        cells = re.findall(r'<td[^>]*>(.*?)</td>', html_text, flags=re.DOTALL | re.IGNORECASE)
+        if not cells:
+            cells = re.findall(r'<(?:div|li|p)[^>]*>(.*?)<\/(?:div|li|p)>', html_text, flags=re.DOTALL | re.IGNORECASE)
+        if not cells:
+            raise RuntimeError(f"{y}年{m}月のページから日付セルを1件も読み取れませんでした")
+
+        current_key = None
+
+        for cell in cells:
+            text_content = re.sub(r'<[^>]+>', ' ', cell).strip()
+            text_content = re.sub(r'\s+', ' ', text_content)
+
+            if not text_content:
+                continue
+
+            date_match = re.search(r'(\d{1,2})[/\u6708](\d{1,2})[\u65e5]?', text_content)
+            if date_match:
+                found_m = int(date_match.group(1))
+                found_d = int(date_match.group(2))
+
+                # 該当年月の年月日文字列を構築して、対象期間内か厳密にチェック
                 try:
-                    html_text = raw_bytes.decode('utf-8')
-                except UnicodeDecodeError:
-                    html_text = raw_bytes.decode('shift_jis', errors='ignore')
+                    # 12月などを前年のクエリで取得している場合の月ズレを考慮
+                    candidate_date = datetime(y, found_m, found_d)
+                    candidate_str = candidate_date.strftime("%Y-%m-%d")
+                except ValueError:
+                    continue
 
-                html_text = html.unescape(html_text)
-                
-                cells = re.findall(r'<td[^>]*>(.*?)</td>', html_text, flags=re.DOTALL | re.IGNORECASE)
-                if not cells:
-                    cells = re.findall(r'<(?:div|li|p)[^>]*>(.*?)<\/(?:div|li|p)>', html_text, flags=re.DOTALL | re.IGNORECASE)
+                if candidate_str in valid_date_set:
+                    current_key = candidate_date.date()
+                    if current_key not in events_by_date:
+                        events_by_date[current_key] = []
 
-                current_key = None
+                    after_text = text_content[date_match.end():].strip()
+                    after_text = re.sub(r'^\s*[\(（]\s*[月火水木金土日祝・・/]+\s*[\)）]', '', after_text).strip()
+                    
+                    cleaned_after = clean_noise(after_text)
+                    if len(cleaned_after) > 1 and not is_system_text(cleaned_after):
+                        if cleaned_after not in events_by_date[current_key]:
+                            events_by_date[current_key].append(cleaned_after)
+                    continue
+                else:
+                    current_key = None # 対象外の日は無視
+                    continue
 
-                for cell in cells:
-                    text_content = re.sub(r'<[^>]+>', ' ', cell).strip()
-                    text_content = re.sub(r'\s+', ' ', text_content)
+            if current_key is not None:
+                lines = re.split(r'<br\s*/?>', cell, flags=re.IGNORECASE)
+                for line in lines:
+                    clean_line = re.sub(r'<[^>]+>', ' ', line).strip()
+                    clean_line = re.sub(r'\s+', ' ', clean_line)
 
-                    if not text_content:
+                    if not clean_line:
+                        continue
+                    if is_system_text(clean_line):
+                        continue
+                    if re.search(r'^\d{1,2}[/\u6708](\d{1,2})[\u65e5]?$', clean_line):
                         continue
 
-                    date_match = re.search(r'(\d{1,2})[/\u6708](\d{1,2})[\u65e5]?', text_content)
-                    if date_match:
-                        found_m = int(date_match.group(1))
-                        found_d = int(date_match.group(2))
+                    cleaned_text = clean_noise(clean_line)
+                    if cleaned_text and len(cleaned_text) > 1:
+                        if cleaned_text not in events_by_date[current_key]:
+                            events_by_date[current_key].append(cleaned_text)
 
-                        # 該当年月の年月日文字列を構築して、対象期間内か厳密にチェック
-                        try:
-                            # 12月などを前年のクエリで取得している場合の月ズレを考慮
-                            candidate_date = datetime(y, found_m, found_d)
-                            candidate_str = candidate_date.strftime("%Y-%m-%d")
-                        except ValueError:
-                            continue
-
-                        if candidate_str in valid_date_set:
-                            current_key = candidate_date.date()
-                            if current_key not in events_by_date:
-                                events_by_date[current_key] = []
-
-                            after_text = text_content[date_match.end():].strip()
-                            after_text = re.sub(r'^\s*[\(（]\s*[月火水木金土日祝・・/]+\s*[\)）]', '', after_text).strip()
-                            
-                            cleaned_after = clean_noise(after_text)
-                            if len(cleaned_after) > 1 and not is_system_text(cleaned_after):
-                                if cleaned_after not in events_by_date[current_key]:
-                                    events_by_date[current_key].append(cleaned_after)
-                            continue
-                        else:
-                            current_key = None # 対象外の日は無視
-                            continue
-
-                    if current_key is not None:
-                        lines = re.split(r'<br\s*/?>', cell, flags=re.IGNORECASE)
-                        for line in lines:
-                            clean_line = re.sub(r'<[^>]+>', ' ', line).strip()
-                            clean_line = re.sub(r'\s+', ' ', clean_line)
-
-                            if not clean_line:
-                                continue
-                            if is_system_text(clean_line):
-                                continue
-                            if re.search(r'^\d{1,2}[/\u6708](\d{1,2})[\u65e5]?$', clean_line):
-                                continue
-
-                            cleaned_text = clean_noise(clean_line)
-                            if cleaned_text and len(cleaned_text) > 1:
-                                if cleaned_text not in events_by_date[current_key]:
-                                    events_by_date[current_key].append(cleaned_text)
-
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                continue
-            else:
-                log(f"[通信注意] {y}年{m}月のデータ取得に失敗しました (HTTP Error {e.code})")
-        except Exception as e:
-            log(f"[通信注意] {y}年{m}月のデータ取得エラー: {e}")
+    if fetched_months == 0:
+        raise RuntimeError("対象月のページを1件も取得できませんでした")
 
     total_event_count = 0
 
@@ -295,7 +337,7 @@ def fetch_schedule(base_date):
         log("対象期間中に該当する一般イベントはありません。", "対象期間中に該当する一般イベントはありません。")
     else:
         log(f"該当イベント数: 計 {total_event_count} 件", f"該当イベント数: 計 {total_event_count} 件")
-    log(f"最終更新: {datetime.now().strftime('%Y/%m/%d %H:%M')}", f"最終更新: {datetime.now().strftime('%Y/%m/%d %H:%M')}")
+    log(f"最終更新: {now_jst().strftime('%Y/%m/%d %H:%M')}", f"最終更新: {now_jst().strftime('%Y/%m/%d %H:%M')}")
     log("----------------------------------------------------", "----------------------------------------------------")
 
     joined_html_lines = '\n'.join(html_lines)
@@ -331,9 +373,9 @@ if __name__ == "__main__":
             try:
                 base_date = datetime.strptime(sys.argv[1], "%Y-%m-%d").date()
             except ValueError:
-                base_date = datetime.now().date()
+                base_date = now_jst().date()
         else:
-            base_date = datetime.now().date()
+            base_date = now_jst().date()
 
         fetch_schedule(base_date)
     except Exception as e:
