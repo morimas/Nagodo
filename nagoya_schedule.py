@@ -306,7 +306,12 @@ def fetch_schedule(base_date):
                 time_str = f"開始 {times[0]}"
 
             if titles or time_str:
-                rendered.append((titles, time_str))
+                rendered.append((titles, time_str, True))
+
+        # 土日だけは、催しが無くても「イベントなし」と出して、
+        # 取得できていること自体が分かるようにする（件数には数えない）
+        if not rendered and current_date.weekday() >= 5:
+            rendered.append((["イベントなし"], "", False))
 
         if rendered:
             weekday_num = current_date.weekday()
@@ -336,10 +341,11 @@ def fetch_schedule(base_date):
 
             log(f"{display_date_con}", f"{display_date_html}")
 
-            for titles, time_str in rendered:
+            for titles, time_str, count_as_event in rendered:
                 for title in titles:
                     log(f" └ {title}", f" └ {html.escape(title)}")
-                    total_event_count += 1
+                    if count_as_event:
+                        total_event_count += 1
 
                 if time_str:
                     log(f" └ {time_str}", f" └ {html.escape(time_str)}")
