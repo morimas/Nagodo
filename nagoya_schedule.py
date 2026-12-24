@@ -188,6 +188,7 @@ def fetch_schedule(base_date):
             raise RuntimeError(f"{y}年{m}月のページから日付セルを1件も読み取れませんでした")
 
         current_key = None
+        current_performance = None
 
         for cell in cells:
             text_content = re.sub(r'<[^>]+>', ' ', cell).strip()
@@ -214,19 +215,25 @@ def fetch_schedule(base_date):
                     if current_key not in events_by_date:
                         events_by_date[current_key] = []
 
+                    # 同じ日に昼・夜公演がある場合に備え、日付セルごとに
+                    # 1公演として分けて保持する（題名が同じでも潰さない）
+                    current_performance = [text_content]
+                    events_by_date[current_key].append(current_performance)
+
                     after_text = text_content[date_match.end():].strip()
                     after_text = re.sub(r'^\s*[\(（]\s*[月火水木金土日祝・・/]+\s*[\)）]', '', after_text).strip()
-                    
+
                     cleaned_after = clean_noise(after_text)
                     if len(cleaned_after) > 1 and not is_system_text(cleaned_after):
-                        if cleaned_after not in events_by_date[current_key]:
-                            events_by_date[current_key].append(cleaned_after)
+                        if cleaned_after not in current_performance:
+                            current_performance.append(cleaned_after)
                     continue
                 else:
                     current_key = None # 対象外の日は無視
+                    current_performance = None
                     continue
 
-            if current_key is not None:
+            if current_key is not None and current_performance is not None:
                 lines = re.split(r'<br\s*/?>', cell, flags=re.IGNORECASE)
                 for line in lines:
                     clean_line = re.sub(r'<[^>]+>', ' ', line).strip()
@@ -241,8 +248,8 @@ def fetch_schedule(base_date):
 
                     cleaned_text = clean_noise(clean_line)
                     if cleaned_text and len(cleaned_text) > 1:
-                        if cleaned_text not in events_by_date[current_key]:
-                            events_by_date[current_key].append(cleaned_text)
+                        if cleaned_text not in current_performance:
+                            current_performance.append(cleaned_text)
 
     if fetched_months == 0:
         raise RuntimeError("対象月のページを1件も取得できませんでした")
@@ -250,18 +257,29 @@ def fetch_schedule(base_date):
     total_event_count = 0
 
     for current_date in target_dates:
-        raw_items = events_by_date.get(current_date, [])
+        performances = events_by_date.get(current_date, [])
 
-        if raw_items:
+        # 月をまたぐ期間では同じ公演を2つの月ページから拾うことがあるため、
+        # 内容が完全に同じ公演だけを除く（昼・夜公演は時刻が違うので残る）
+        unique_performances = []
+        seen_performances = set()
+        for performance in performances:
+            key = tuple(performance)
+            if key not in seen_performances:
+                seen_performances.add(key)
+                unique_performances.append(performance)
+
+        rendered = []
+        for raw_items in unique_performances:
             times = []
             titles = []
-            
+
             for item in raw_items:
                 found_times = re.findall(r'\d{1,2}:\d{2}', item)
                 for t in found_times:
                     if t not in times:
                         times.append(t)
-                
+
                 # 日付そのものや不要なエコー文字がタイトルに紛れ込むのを防ぐ
                 if re.search(r'^\d{1,2}/\d{1,2}', item):
                     continue
@@ -269,10 +287,10 @@ def fetch_schedule(base_date):
                 pure_title = re.sub(r'\d{1,2}:\d{2}', '', item).strip()
                 pure_title = re.sub(r'[／〜～]', ' ', pure_title).strip()
                 pure_title = re.sub(r'\s+', ' ', pure_title)
-                
+
                 if pure_title in ["開場", "開始", "／", "開場 開始", "---", "開場 --- 開始", ""] or re.match(r'^[開場開始\s／\-]+$', pure_title):
                     continue
-                
+
                 if pure_title and len(pure_title) > 1:
                     if not is_system_text(pure_title):
                         if HIDE_PRIVATE_EVENTS and "関係者イベント" in pure_title:
@@ -287,48 +305,46 @@ def fetch_schedule(base_date):
             elif len(times) == 1:
                 time_str = f"開始 {times[0]}"
 
-            valid_events = []
-            seen_titles = set()
-            for title in titles:
-                if title not in seen_titles:
-                    seen_titles.add(title)
-                    valid_events.append(title)
+            if titles or time_str:
+                rendered.append((titles, time_str))
 
-            if valid_events or time_str:
-                weekday_num = current_date.weekday()
-                weekday_kanji = ["月", "火", "水", "木", "金", "土", "日"][weekday_num]
-                
-                is_holiday = any("祝" in str(item) for item in raw_items) or (weekday_num == 6)
-                is_saturday = (weekday_num == 5)
+        if rendered:
+            weekday_num = current_date.weekday()
+            weekday_kanji = ["月", "火", "水", "木", "金", "土", "日"][weekday_num]
 
-                formatted_date_raw = current_date.strftime(f"%Y年%m月%d日({weekday_kanji})")
+            all_items = [item for performance in unique_performances for item in performance]
+            is_holiday = any("祝" in str(item) for item in all_items) or (weekday_num == 6)
+            is_saturday = (weekday_num == 5)
 
-                # コンソール用カラー
-                if is_saturday:
-                    display_date_con = f"{COLOR_BLUE}{formatted_date_raw}{COLOR_RESET}"
-                elif is_holiday:
-                    display_date_con = f"{COLOR_RED}{formatted_date_raw}{COLOR_RESET}"
-                else:
-                    display_date_con = formatted_date_raw
+            formatted_date_raw = current_date.strftime(f"%Y年%m月%d日({weekday_kanji})")
 
-                # HTML用カラー（土曜:青、日曜祝日:赤）
-                if is_saturday:
-                    display_date_html = f'<span style="color: #0066cc; font-weight: bold;">{html.escape(formatted_date_raw)}</span>'
-                elif is_holiday:
-                    display_date_html = f'<span style="color: #cc0000; font-weight: bold;">{html.escape(formatted_date_raw)}</span>'
-                else:
-                    display_date_html = f'<span style="font-weight: bold;">{html.escape(formatted_date_raw)}</span>'
+            # コンソール用カラー
+            if is_saturday:
+                display_date_con = f"{COLOR_BLUE}{formatted_date_raw}{COLOR_RESET}"
+            elif is_holiday:
+                display_date_con = f"{COLOR_RED}{formatted_date_raw}{COLOR_RESET}"
+            else:
+                display_date_con = formatted_date_raw
 
-                log(f"{display_date_con}", f"{display_date_html}")
+            # HTML用カラー（土曜:青、日曜祝日:赤）
+            if is_saturday:
+                display_date_html = f'<span style="color: #0066cc; font-weight: bold;">{html.escape(formatted_date_raw)}</span>'
+            elif is_holiday:
+                display_date_html = f'<span style="color: #cc0000; font-weight: bold;">{html.escape(formatted_date_raw)}</span>'
+            else:
+                display_date_html = f'<span style="font-weight: bold;">{html.escape(formatted_date_raw)}</span>'
 
-                for title in valid_events:
+            log(f"{display_date_con}", f"{display_date_html}")
+
+            for titles, time_str in rendered:
+                for title in titles:
                     log(f" └ {title}", f" └ {html.escape(title)}")
                     total_event_count += 1
-                
+
                 if time_str:
                     log(f" └ {time_str}", f" └ {html.escape(time_str)}")
-                
-                log("", "")
+
+            log("", "")
 
     # 末尾のまとめブロック
     log("----------------------------------------------------", "----------------------------------------------------")
